@@ -39,6 +39,7 @@ struct MenuContent: View {
         Toggle("Only Run When Connected to Power", isOn: $c.onlyOnPower)
         Toggle("Stay Awake With Lid Closed", isOn: $c.lidClosedMode)
         Toggle("Keep Display On", isOn: $c.keepDisplayOn)
+        Toggle("When Locked, Sleep After Work Finishes", isOn: $c.sleepWhenLockedAndQuiet)
 
         if c.lidClosedMode && !c.passwordFreeReady {
             Divider()
