@@ -21,12 +21,14 @@ LM Studio, or any long job that dies the moment the lid shuts.
 - **"Only run when connected to power."** On by default. Unplug and AgentAwake
   pauses instantly, turns normal sleep back on, and puts a closed Mac to sleep so
   it never cooks in your bag. Plug back in and it resumes by itself.
+- **Sleeps when the work is done.** Lock your Mac and walk away. It stays awake
+  while your agents are busy, then goes to sleep after 15 quiet minutes.
 - **One click from the menu bar.** No terminal commands to remember, no
   `caffeinate` windows left open.
 - **Never changes your Energy settings.** It overrides sleep only while it's on.
   Turn it off or quit, and your normal sleep timers are back.
 - **Tiny, native and open source.** Swift and SwiftUI, no Electron, no
-  analytics, no network access. About 400 lines you can read in ten minutes.
+  analytics, no network access. Small enough to read in one sitting.
 
 ## Features
 
@@ -36,6 +38,7 @@ LM Studio, or any long job that dies the moment the lid shuts.
 | **Only Run When Connected to Power** | Pauses automatically on battery, resumes on AC power. |
 | **Stay Awake With Lid Closed** | Keeps the Mac running with the lid shut, no external monitor needed. |
 | **Keep Display On** | Also stops the screen from dimming and sleeping (lid open). |
+| **When Locked, Sleep After Work Finishes** | On by default. While the screen is locked, stays awake only until your agents have been quiet for 15 minutes. |
 | **Open at Login** | Starts AgentAwake when you log in. |
 
 The menu bar icon is a moon while your Mac sleeps normally and a sun while
@@ -91,6 +94,27 @@ can answer.
 **Power monitoring:** AgentAwake listens for power-source changes from IOKit
 (`IOPSNotificationCreateRunLoopSource`), so switching between battery and AC is
 handled immediately, without polling.
+
+**Locked screen:** while the screen is locked, AgentAwake checks every 30 seconds
+whether work is still happening. It counts as busy if any of these average 5% or
+more of one CPU core:
+
+- anything running in a terminal, tmux or an SSH session, including builds
+- known agents and model runners (Claude, Codex, Cursor, Windsurf, Aider, Gemini,
+  Goose, OpenCode, Ollama, LM Studio, llama.cpp) and anything they start
+
+Running `caffeinate` yourself from a shell also counts. After 15 minutes with
+nothing busy, AgentAwake stops holding the Mac awake and puts it to sleep. With the
+lid open, it first waits for other apps that asked macOS to stay awake, such as a
+backup or music. Unlocking puts everything back to normal.
+
+A job that uses almost no CPU for 15 minutes, like a slow download or an agent
+waiting on a remote server, looks finished. For those, turn the option off or run
+`caffeinate` in a terminal. To see what kept a locked Mac awake:
+
+```bash
+log show --last 12h --info --predicate 'subsystem == "app.agentawake.AgentAwake"'
+```
 
 **Safety nets:**
 

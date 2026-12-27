@@ -4,6 +4,7 @@ import IOKit
 import IOKit.ps
 import IOKit.pwr_mgt
 import ServiceManagement
+import os
 
 /// Owns all of the keep-awake state.
 ///
@@ -22,10 +23,15 @@ final class AwakeController: ObservableObject {
         static let onlyOnPower = "onlyOnPower"
         static let lidClosedMode = "lidClosedMode"
         static let keepDisplayOn = "keepDisplayOn"
+        static let sleepWhenLockedAndQuiet = "sleepWhenLockedAndQuiet"
     }
 
     static let sudoersPath = "/etc/sudoers.d/agentawake"
     private static let pmset = "/usr/bin/pmset"
+
+    /// How often to look for agent activity while the screen is locked.
+    private static let checkInterval: TimeInterval = 30
+    private static let log = Logger(subsystem: "app.agentawake.AgentAwake", category: "lock")
 
     private let defaults = UserDefaults.standard
 
@@ -42,6 +48,9 @@ final class AwakeController: ObservableObject {
     }
     @Published var keepDisplayOn: Bool {
         didSet { defaults.set(keepDisplayOn, forKey: Key.keepDisplayOn); apply() }
+    }
+    @Published var sleepWhenLockedAndQuiet: Bool {
+        didSet { defaults.set(sleepWhenLockedAndQuiet, forKey: Key.sleepWhenLockedAndQuiet); apply() }
     }
     @Published var launchAtLogin: Bool {
         didSet {
@@ -64,6 +73,13 @@ final class AwakeController: ObservableObject {
     private var powerSource: CFRunLoopSource?
     private var updatingLoginItem = false
 
+    // Only used while the screen is locked.
+    private var screenLocked = false
+    private var checkTimer: Timer?
+    private var quietTimer: QuietTimer?
+    private var detector = ActivityDetector()
+    private var sleepPending = false
+
     private init() {
         let d = UserDefaults.standard
         d.register(defaults: [
@@ -71,17 +87,22 @@ final class AwakeController: ObservableObject {
             Key.onlyOnPower: true,
             Key.lidClosedMode: false,
             Key.keepDisplayOn: false,
+            Key.sleepWhenLockedAndQuiet: true,
         ])
         enabled = d.bool(forKey: Key.enabled)
         onlyOnPower = d.bool(forKey: Key.onlyOnPower)
         lidClosedMode = d.bool(forKey: Key.lidClosedMode)
         keepDisplayOn = d.bool(forKey: Key.keepDisplayOn)
+        sleepWhenLockedAndQuiet = d.bool(forKey: Key.sleepWhenLockedAndQuiet)
         launchAtLogin = SMAppService.mainApp.status == .enabled
         onACPower = Self.readIsOnACPower()
         lidSleepDisabled = Self.readSleepDisabled()
         passwordFreeReady = Self.checkPasswordFree()
 
+        screenLocked = SystemState.isScreenLocked() ?? false
+
         startPowerMonitoring()
+        startLockMonitoring()
         // Run once the app has finished launching. This also cleans up a leftover
         // `disablesleep 1` from a crash or forced quit.
         DispatchQueue.main.async { [weak self] in self?.apply() }
@@ -90,6 +111,7 @@ final class AwakeController: ObservableObject {
     var statusText: String {
         if !enabled { return "Off: your Mac sleeps normally" }
         if onlyOnPower && !onACPower { return "Paused: running on battery" }
+        if quietTimer?.isQuiet == true { return "Paused: locked, and work has finished" }
         if lidClosedMode && lidSleepDisabled { return "On: awake, even with the lid closed" }
         return "On: keeping your Mac awake"
     }
@@ -99,7 +121,9 @@ final class AwakeController: ObservableObject {
     /// Brings the system in line with the current settings and power source.
     private func apply() {
         let powerOK = !onlyOnPower || onACPower
-        let shouldHold = enabled && powerOK
+        let wantsAwake = enabled && powerOK
+        updateActivityChecks(wantsAwake && sleepWhenLockedAndQuiet && screenLocked)
+        let shouldHold = wantsAwake && quietTimer?.isQuiet != true
 
         // 1. Idle-sleep assertion (lid open).
         let wantedAssertion: Bool? = shouldHold ? keepDisplayOn : nil
@@ -190,6 +214,83 @@ final class AwakeController: ObservableObject {
             root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0
         )?.takeRetainedValue() else { return false }
         return (value as? Bool) ?? false
+    }
+
+    // MARK: Locked screen
+
+    private func startLockMonitoring() {
+        let center = DistributedNotificationCenter.default()
+        for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
+            center.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                self?.screenLockChanged(locked)
+            }
+        }
+    }
+
+    private func screenLockChanged(_ locked: Bool) {
+        guard locked != screenLocked else { return }
+        screenLocked = locked
+        apply()
+    }
+
+    /// Starts or stops watching for agent activity. Every lock starts a fresh quiet period.
+    private func updateActivityChecks(_ shouldCheck: Bool) {
+        guard shouldCheck != (checkTimer != nil) else { return }
+        checkTimer?.invalidate()
+        checkTimer = nil
+        quietTimer = nil
+        sleepPending = false
+        guard shouldCheck else { return }
+
+        // systemUptime doesn't advance during sleep, so time asleep never counts as quiet.
+        let now = ProcessInfo.processInfo.systemUptime
+        quietTimer = QuietTimer(now: now)
+        detector = ActivityDetector()
+        _ = detector.findBusyProcess(in: SystemState.processes(), at: now)
+
+        let timer = Timer(timeInterval: Self.checkInterval, repeats: true) { [weak self] _ in
+            self?.checkActivity()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        checkTimer = timer
+    }
+
+    private func checkActivity() {
+        // In case the unlock notification was missed.
+        if SystemState.isScreenLocked() == false {
+            screenLockChanged(false)
+            return
+        }
+        guard let wasQuiet = quietTimer?.isQuiet else { return }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let busy = detector.findBusyProcess(in: SystemState.processes(), at: now)
+        quietTimer?.record(busy: busy != nil, at: now)
+        if let busy {
+            Self.log.info("Locked, still working: \(busy, privacy: .public)")
+        }
+
+        let isQuiet = quietTimer?.isQuiet == true
+        if isQuiet != wasQuiet {
+            Self.log.notice("\(isQuiet ? "Work finished, allowing sleep" : "Work resumed, staying awake", privacy: .public)")
+            // With the lid shut, turning lid-closed mode off already puts the Mac to sleep.
+            sleepPending = isQuiet && !(lidSleepDisabled && Self.isLidClosed())
+            apply()
+        }
+        if sleepPending { sleepIfNothingElseNeedsTheMac() }
+    }
+
+    /// The Mac's own sleep timer may be set to "never" on power, so ask for sleep
+    /// directly, once per quiet spell. Waits for anyone typing at the lock screen and
+    /// for other apps that asked macOS to stay awake.
+    private func sleepIfNothingElseNeedsTheMac() {
+        guard SystemState.secondsSinceLastInput() >= 60 else { return }
+        if let app = SystemState.otherAppPreventingSleep() {
+            Self.log.notice("Work finished, but \(app, privacy: .public) is keeping the Mac awake")
+            return
+        }
+        sleepPending = false
+        _ = Self.run(Self.pmset, ["sleepnow"])
     }
 
     // MARK: Lid-closed mode (pmset disablesleep)
